@@ -261,6 +261,8 @@ typedef struct {
     int      build_raw;
     int      raw_headerless;    /* /R flag: omit IRW header */
     int      dual_bank;
+    int      load2;       /* /LOAD2: tables as LOAD2.EXE (03/14/95) writes them */
+    int      glo_on;      /* /LOAD2: a GLO> is in effect, images get .global */
     int      limit3scales;
     int      pad4bits;
     int      align16;
@@ -281,6 +283,7 @@ typedef struct {
     uint32_t base_addr;
     uint32_t end_addr;
     int      bank;
+    int      has_bank;   /* the last ***> line named one */
 
     IhdrField ihdr[IHDR_MAX];
     int      n_ihdr;
@@ -487,6 +490,14 @@ static void irw_write_bits(uint32_t val, int nbits) {
 }
 
 /* Flush the final partial word so the pending bits land in g.irw_data. */
+/* /L: start the next image at a 16-bit aligned image-ROM address (the section
+ * base plus the position within the section) */
+static uint32_t section_base_bit;
+static void irw_align(void) {
+    while (g.align16 && ((g.base_addr + g.irw_bit - section_base_bit) & 15))
+        irw_write_bits(0, 1);
+}
+
 static void irw_finalize(void) {
     if (irw_bc > 0)
         irw_flush_word();
@@ -892,7 +903,12 @@ static CompParams analyze_image(ImgFile *img, IMG_REC *rec, int bpp, int pttbl_s
 
     p.sizx = pttbl_sizx > 0 ? pttbl_sizx : OUT_STRIDE(rec->w);
     p.sizy = rec->h;
-    if (g.xon) { p.sizx = OUT_STRIDE(p.sizx + 1); p.sizy++; }
+    if (g.xon) {
+        /* LOAD2 pads the width once (31 -> 32), not before and after the extra pixel (31 -> 36) */
+        int w = g.load2 && pttbl_sizx <= 0 ? rec->w : p.sizx;
+        p.sizx = OUT_STRIDE(w + 1);
+        p.sizy++;
+    }
     if (p.sizx < 1) p.sizx = 1;
     if (p.sizy < 1) p.sizy = 1;
     p.ctrl_zero = (real_bpp & 0x100) ? 1 : 0;
@@ -1218,6 +1234,7 @@ static void rlc_encode(uint8_t *pix, int w, int h, int stride) {
  * ========================================================================= */
 
 static uint32_t encode_image(ImgFile *img, IMG_REC *rec, CompParams *cp, int bpp) {
+    irw_align();
     uint32_t sag = g.irw_bit;
     uint8_t *pix = img_pixels(img, rec);
     int img_stride = IMG_STRIDE(rec->w);
@@ -1278,7 +1295,7 @@ static uint32_t encode_image(ImgFile *img, IMG_REC *rec, CompParams *cp, int bpp
             if (g.xon && (!g.zon || !do_cmp)) zw = OUT_STRIDE(rec->w + 1);
             if (zw < 1) zw = 1;
             for (int x = 0; x < zw; x++)
-                irw_write_bits(x < rec->w ? row[x] : 0, bpp);
+                irw_write_bits(x < rec->w && (!g.load2 || y < rec->h) ? row[x] : 0, bpp);
         }
     }
 
@@ -1299,6 +1316,7 @@ static uint32_t encode_scaled(ImgFile *img, IMG_REC *rec, int bpp, int denom) {
     int stride = IMG_STRIDE(rec->w);
     uint8_t *pix = img_pixels(img, rec);
     uint8_t *sbuf = (uint8_t*)calloc(sw, 1);
+    irw_align();
     uint32_t sag = g.irw_bit;
 
     for (int y = 0; y < sh; y++) {
@@ -1333,6 +1351,12 @@ static void write_pal_header(FILE *fp) {
     fprintf(fp, "\t.include imgtbl.glo\r\n");
     fprintf(fp, "\t.DATA\r\n");
     fprintf(fp, "\t.even\r\n\r\n");
+}
+
+static int ihdr_has(int field) {
+    for (int i = 0; i < g.n_ihdr; i++)
+        if (g.ihdr[i].field == field) return 1;
+    return 0;
 }
 
 static void write_palette(PaletteEntry *pe, ImgFile *img, int palnum, int actual_idx) {
@@ -1379,7 +1403,10 @@ static void write_palette(PaletteEntry *pe, ImgFile *img, int palnum, int actual
     if (g.pal_fp)
         fprintf(g.pal_fp, "\r\n");
 
-    if (g.glo_fp)
+    if (g.glo_fp && g.load2 && g.glo_on && strcmp(g.glo_file, g.main_glo_path)) {
+        FILE *m = fopen(g.main_glo_path, "a");
+        if (m) { fprintf(m, "\t.globl\t%s\r\n", pe->name); fclose(m); }
+    } else if (g.glo_fp)
         fprintf(g.glo_fp, "\t.globl\t%s\r\n", pe->name);
 }
 
@@ -1439,6 +1466,24 @@ static uint32_t section_base_bit = 0;
  * SZ_L fields get their own .long line. The line breaks follow the IHDR spec:
  * consecutive SZ_W fields share a line, SZ_L fields force a new line.
  * All skipped fields (PAL when POF>) are omitted entirely. */
+/* /LOAD2: a name already in the current table file is not listed again, though its
+ * data is still written (LOAD2.EXE warns about "images named [X]" in several libraries) */
+static int load2_listed(const char *table, const char *name) {
+    static char **seen;
+    static int n;
+    static char cur[MAX_PATH];
+    if (strcmp(cur, table)) {
+        while (n) free(seen[--n]);
+        snprintf(cur, sizeof cur, "%s", table);
+    }
+    for (int i = 0; i < n; i++)
+        if (!strcmp(seen[i], name)) return 1;
+    seen = realloc(seen, (n + 1) * sizeof *seen);
+    if (!seen || !(seen[n] = strdup(name))) die("out of memory");
+    n++;
+    return 0;
+}
+
 static void write_image_tbl(FILE *fp, ImageEntry *ie) {
     fprintf(fp, "%s:\r\n", ie->name);
 
@@ -1459,8 +1504,11 @@ static void write_image_tbl(FILE *fp, ImageEntry *ie) {
             if (f == IHDR_SAG) {
                 uint32_t base = g.base_addr;
                 if (g.dual_bank) {
-                    int dbank = g.base_addr >= 0x2000000 ? (int)((g.base_addr - 0x2000000) / 0x4000000) : 0;
+                    if (g.load2) base += (uint32_t)g.bank * 0x4000000u - 0x2000000u;
+                    else {
+                        int dbank = g.base_addr >= 0x2000000 ? (int)((g.base_addr - 0x2000000) / 0x4000000) : 0;
                     base += (uint32_t)dbank * 0x2000000;
+                    }
                 }
                 /* Check if PAL:L immediately follows (combine for normal, separate for /OLD) */
                 int next_is_pal = 0;
@@ -1556,6 +1604,35 @@ static void write_image_tbl(FILE *fp, ImageEntry *ie) {
 
 }
 
+/* /LOAD2: ".globl palette" once in each GLO> file */
+static void glo_palette(const char *name) {
+    static char (*seen)[MAX_PATH + PAL_NAME_LEN + 1];
+    static int n, cap;
+    char key[MAX_PATH + PAL_NAME_LEN + 1];
+    snprintf(key, sizeof key, "%s\n%.*s", g.glo_file, PAL_NAME_LEN, name);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(seen[i], key)) return;
+    if (n == cap) {
+        cap = cap ? cap * 2 : 256;
+        seen = realloc(seen, cap * sizeof *seen);
+        if (!seen) die("out of memory");
+    }
+    strcpy(seen[n++], key);
+    fprintf(g.glo_fp, "\t.globl\t%s\r\n", name);
+}
+
+/* /LOAD2: one copy of a background palette however many backgrounds use it */
+static int bgnd_pal_seen(const char *name) {
+    static char **seen;
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(seen[i], name)) return 1;
+    seen = realloc(seen, (n + 1) * sizeof *seen);
+    if (!seen || !(seen[n] = strdup(name))) die("out of memory");
+    n++;
+    return 0;
+}
+
         static void write_global(const char *name) {
      if (!g.glo_fp) return;
      fprintf(g.glo_fp, "\t.%s\t%s\r\n",
@@ -1617,6 +1694,7 @@ static void parse_ihdr(const char *line) {
 static void parse_addr(const char *line) {
     unsigned long addr = 0, end = 0;
     int bank = 0;
+    g.has_bank = 0;
     /* LOD syntax is `***> addr[,bank]` (the second field is the bank number,
      * written to IRW header offset 0x3C). */
     {
@@ -1627,6 +1705,7 @@ static void parse_addr(const char *line) {
         while (endp && (*endp == ' ' || *endp == '\t')) endp++;
         if (endp && *endp == ',') {
             bank = (int)strtol(endp + 1, NULL, 10);
+            g.has_bank = 1;
         }
     }
     fprintf(stderr, "PARSE_ADDR: line=[%s] addr=0x%lx end=0x%lx bank=%d\n", line+4, addr, end, bank);
@@ -1646,6 +1725,13 @@ static PAL_REC* find_user_palette(ImgFile *img, int stored_palnum) {
     if (idx < 0 || idx >= img->n_palettes)
         return NULL;
     return &img->pals[idx];
+}
+
+/* /B: bits per pixel from the palette's declared size, 0 if not asked or unknown */
+static int palette_bpp(ImgFile *img, int stored_palnum) {
+    if (!g.bpp_from_pal) return 0;
+    PAL_REC *p = find_user_palette(img, stored_palnum);
+    return p && p->bitspix >= 1 && p->bitspix <= 8 ? p->bitspix : 0;
 }
 
 static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_override) {
@@ -1779,6 +1865,8 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
             if (bpp_overflow) bpp |= 0x100;  /* flag for ctrl_zero */
         } else if (g.old_mode) {
             bpp = 8;  /* /OLD mode defaults to 8bpp (LOAD.EXE behavior) */
+        } else if (palette_bpp(cur->imgfile, rec->palnum)) {
+            bpp = palette_bpp(cur->imgfile, rec->palnum);   /* /B */
         } else {
                /* Auto pixel packing: select bpp per image */
               uint8_t *pix = img_pixels(cur->imgfile, rec);
@@ -1996,7 +2084,7 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
 
         /* Palette: stored palnum includes 3 defaults */
         PAL_REC *prec = find_user_palette(cur->imgfile, rec->palnum);
-        if (prec && g.pon) {
+        if (prec && g.pon && (!g.load2 || ihdr_has(IHDR_PAL))) {
             char pname[PAL_NAME_LEN+1];
             strncpy(pname, prec->name, PAL_NAME_LEN);
             pname[PAL_NAME_LEN] = 0;
@@ -2044,7 +2132,7 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
                   if (dedup_table[di].sum == ck && dedup_table[di].max_val == max_val &&
                       dedup_table[di].sizx == cp.sizx && dedup_table[di].sizy == cp.sizy &&
                       dedup_table[di].ctrl == cp.ctrl &&
-                      dedup_table[di].sum2 == ck2 &&
+                      (g.load2 || dedup_table[di].sum2 == ck2) &&
                       (!g.old_mode || dedup_table[di].anix == rec->anix) &&
                      (g.old_mode == 0 || g.old_mode == 2 || dedup_table[di].aniy == rec->aniy)) {
                        /* Verify with byte-per-byte comparison.
@@ -2135,12 +2223,25 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
             ie->scale_ctrls[s] = cp.ctrl;
         }
 
-          if (g.build_tables && g.asm_fp)
+          int listed = g.load2 && g.build_tables && g.asm_fp
+                       && load2_listed(g.asm_path, ie->name[0] ? ie->name : name);
+          if (listed)
+              fprintf(stderr, "WARNING! images named [%s] in more than one .img library, listed once\n", name);
+          else if (g.build_tables && g.asm_fp)
               write_image_tbl(g.asm_fp, ie);
 
           /* Write .globl for each image. /OLD mode only: use the TBL label
            * name (without +META suffix) and only for main IMGTBL.ASM entries;
            * per-game TBL images don't get .globl in IMGTBL.GLO. */
+          if (g.glo_fp && g.load2 && g.glo_on && g.build_tables && g.pon && ie->pal_name[0]
+              && strcmp(g.glo_file, g.main_glo_path))
+              glo_palette(ie->pal_name);
+
+          if (g.glo_fp && g.load2 && g.build_tables && !listed
+              && ((g.glo_on && strcmp(g.glo_file, g.main_glo_path))
+                  || strstr(g.asm_path, "IMGTBL.ASM")))
+              fprintf(g.glo_fp, "\t.global\t%s\r\n", ie->name[0] ? ie->name : name);
+
           if (g.glo_fp && g.old_mode) {
               if (g.asm_path[0] && strstr(g.asm_path, "IMGTBL") != NULL) {
                   const char *globl_name = ie->name[0] ? ie->name : name;
@@ -2249,7 +2350,12 @@ static void process_lod(const char *lod_path) {
     CurrentImg cur;
     memset(&cur, 0, sizeof(cur));
 
-    if (g.old_mode)
+    /* LOAD2 starts at the bottom of image memory when there is no ***> line */
+    if (g.load2 && !g.base_addr) g.base_addr = 0x2000000;
+
+    if (g.load2)
+        parse_ihdr("IHDR SIZX:W,SIZY:W,SAG:L,ANIX:W,ANIY:W,CTRL:W,PAL:L");
+    else if (g.old_mode)
         parse_ihdr("IHDR SIZX:W,SIZY:W,ANIX:W,ANIY:W,SAG:L,PAL:L");
     else
         parse_ihdr("IHDR SIZX:W,SIZY:W,ANIX:W,ANIY:W,SAG:L,CTRL:W,PAL:L,PWRD1:W,PWRD2:W,PWRD3:W,PT3Y:W");
@@ -2288,13 +2394,16 @@ static void process_lod(const char *lod_path) {
                      strncpy(g.asm_path, full, MAX_PATH-1);
                      fseek(g.asm_fp, 0, SEEK_END);
                      /* ASM> switch: reset current GLO to IMGTBL.GLO */
-                     if (g.build_tables && g.main_glo_path[0]) {
+                     if (g.build_tables && g.main_glo_path[0] && !g.load2) {
                          if (g.glo_fp) fclose(g.glo_fp);
                          g.glo_fp = fopen(g.main_glo_path, "a");
                          if (!g.glo_fp) die("cannot reopen: %s", g.main_glo_path);
                      }
                       if (ftell(g.asm_fp) == 0) {
-                          if (g.old_mode) {
+                          if (g.load2 && strstr(fname, "IMGTBL.ASM")) {
+                              fprintf(g.asm_fp, "\t.FILE \"imgtbl.asm\"\r\n\t.OPTION B,D,L,T\r\n\r\n"
+                                                "\t.include imgtbl.glo\r\n\t.DATA\r\n\t.even\r\n");
+                          } else if (g.old_mode) {
                               char *fn = basename_p(full);
                               int is_main = (strstr(fn, "IMGTBL") != NULL);
                               if (is_main) {
@@ -2335,9 +2444,15 @@ static void process_lod(const char *lod_path) {
                     int first = 1;
                     for (int gi = 0; gi < g.n_glo_files; gi++)
                         if (strcmp(g.glo_files[gi], fname) == 0) { first = 0; break; }
+                    if (g.load2 && !strcasecmp(fname, "IMGTBL.GLO") && g.main_glo_path[0]) {
+                        strncpy(full, g.main_glo_path, MAX_PATH-1);
+                        first = 0;
+                    }
                     g.glo_fp = fopen(full, (!g.append && first) ? "w" : "a");
                 }
                 if (!g.glo_fp) die("cannot create %s", full);
+                g.glo_on = 1;
+                strncpy(g.glo_file, full, MAX_PATH-1);
                 /* Track GLO filename for IMGTBL.ASM generation (deduplicate) */
                 if (g.n_glo_files < 64) {
                     int dup = 0;
@@ -2715,6 +2830,7 @@ static void process_lod(const char *lod_path) {
 
                   if (!img_written[di]) {
                       img_written[di] = 1;
+                      irw_align();
                       img_sags[di] = g.irw_bit;
 
                         int per_bpp;
@@ -2828,7 +2944,8 @@ static void process_lod(const char *lod_path) {
                                                             (best_lm << 8) | (do_cmp ? 0x80 : 0));
                               for (int di2 = 0; di2 < n_dedup; di2++) {
                                   if (dedup_table[di2].sum == ck && dedup_table[di2].max_val == max_val &&
-                                      dedup_table[di2].ctrl == bg_ctrl) {
+                                      dedup_table[di2].ctrl == bg_ctrl &&
+                                      (!g.load2 || (dedup_table[di2].sizx == sizx_a && dedup_table[di2].sizy == h))) {
                                       bg_dedup_idx = di2; break;
                                   }
                               }
@@ -2928,7 +3045,8 @@ static void process_lod(const char *lod_path) {
                     const char *hx = g.old_mode && !g.intel_hex ? ">%X" : "0%xH";
                     fprintf(g.bgnd_fp, "\t.word\t%d,%d%s\r\n", w, h, first_bgnd ? "\t;x size, y size" : "");
                     fprintf(g.bgnd_fp, "\t.long\t");
-                    fprintf(g.bgnd_fp, hx, g.base_addr + img_sags[di]);
+                    fprintf(g.bgnd_fp, hx, g.base_addr + img_sags[di]
+                        + (g.load2 && g.dual_bank ? (uint32_t)g.bank * 0x4000000u - 0x2000000u : 0u));
                     fprintf(g.bgnd_fp, "%s\r\n", first_bgnd ? "\t;address" : "");
                     if (!g.old_mode)
                         fprintf(g.bgnd_fp, "\t.word\t0%XH%s\r\n", ctrl, first_bgnd ? "\t;dma ctrl" : "");
@@ -3001,7 +3119,7 @@ static void process_lod(const char *lod_path) {
                            for (int di = 0; di < n_bdds; di++) {
                                if (bdds[di].idx == ii) {
                                     wx_blks = (wx_blks & 0xFFF0) | 0x0040 | (gobjs[gi].fl & 0x0F);
-                   hdr_idx = di * 2;
+                   hdr_idx = g.load2 ? di | ((gobjs[gi].fl >> 4) & 3) << 12 : di * 2;
                     break;
                                }
                            }
@@ -3102,6 +3220,7 @@ static void process_lod(const char *lod_path) {
                     for (int pi2 = 0; pi2 < g.n_palettes; pi2++)
                         if (g.palettes[pi2].written && strcmp(g.palettes[pi2].name, pals[pi].name) == 0)
                             { already_written = 1; break; }
+                    if (g.load2 && bgnd_pal_seen(pals[pi].name)) already_written = 1;
                     if (already_written) continue;
                     fprintf(g.bgndpal_fp, "%s:\t;PAL #%d\r\n", pals[pi].name, pi);
                     fprintf(g.bgndpal_fp, "\t.word\t%d\t;pal size\r\n", pals[pi].cnt);
@@ -3113,6 +3232,13 @@ static void process_lod(const char *lod_path) {
                     }
                     fputs("\r\n\r\n", g.bgndpal_fp);
                 }
+
+            /* LOAD2 lists each background's palettes after the new ones */
+            if (g.load2 && g.bgndpal_fp && np > 0) {
+                fprintf(g.bgndpal_fp, "%sPALS:\r\n", hdr_suffix);
+                for (int pi = 0; pi < np; pi++)
+                    fprintf(g.bgndpal_fp, "\t.long\t%s\r\n", pals[pi].name);
+            }
 
             if (g.verbose) printf("  %s: %d BDD images, %d BGND output, %d palettes\n", bdb_name, n_bdds, bgnd_count, np);
             free(bdd_data);
@@ -3149,6 +3275,8 @@ static void process_lod(const char *lod_path) {
         const char *ext = strrchr(g.tbl_files[ft], '.');
         if (g.old_mode && ext && (strcmp(ext, ".ASM") == 0 || strcmp(ext, ".GLO") == 0))
             continue; /* /OLD: skip .TEXT for ASM/GLO files */
+        if (g.load2 && strstr(g.tbl_files[ft], "IMGTBL.ASM"))
+            continue; /* LOAD2 ends it with the .include lines */
         FILE *tf = fopen(g.tbl_files[ft], "r+");
         if (tf) {
             fseek(tf, 0, SEEK_END);
@@ -3186,8 +3314,11 @@ static void write_irw(const char *path) {
     /* base_addr from ***> at 0x2C (uint32 LE) */
     uint32_t base = g.base_addr;
     if (g.dual_bank) {
-        int dbank = g.base_addr >= 0x2000000 ? (int)((g.base_addr - 0x2000000) / 0x4000000) : 0;
+        if (g.load2) ;
+                    else {
+                        int dbank = g.base_addr >= 0x2000000 ? (int)((g.base_addr - 0x2000000) / 0x4000000) : 0;
         base += (uint32_t)dbank * 0x2000000;
+                    }
     }
     hdr[0x2C] = (uint8_t)((base >> 0) & 0xff);
     hdr[0x2D] = (uint8_t)((base >> 8) & 0xff);
@@ -3218,6 +3349,7 @@ static void write_irw(const char *path) {
     } else {
         hdr[0x3C] = (uint8_t)(g.bank & 0xff);
         hdr[0x3D] = (uint8_t)((g.bank >> 8) & 0xff);
+        if (g.load2 && !g.has_bank) hdr[0x3C] = hdr[0x3D] = 0xFF;
     }
 
     FILE *f = fopen(path, "wb");
@@ -3257,41 +3389,87 @@ static void write_irw(const char *path) {
  * Command line
  * ========================================================================= */
 
-static void print_usage(const char *arg) {
-    printf("loadimg v%s - Williams/Midway arcade image loader\n", VERSION);
-    printf("Usage: loadimg <lod_file> [flags]\n");
-    printf("\n");
-    printf("Flags:\n");
-    printf("  /R[=PATH]  Headerless raw IRW (no 0x44-byte header)\n");
-    printf("  /T[=DIR]   Generate table files (.tbl/.asm/.glo)\n");
-    printf("  /F[=DIR]   Raw file output directory\n");
-    printf("  /I=PATH    Image source directory\n");
-    printf("  /D=PATH    LOD file directory\n");
-    printf("  /V         Verbose output\n");
-    printf("  /E         Dual-banked image memory (ED adjustment)\n");
-    printf("  /P         Pad output stride to 4-pixel boundary\n");
-    printf("  /L         Align to 16-bit boundary\n");
-    printf("  /B         bpp from palette size\n");
-    printf("  /3         Limit scales to 3\n");
-    printf("  /A         Append mode (don't overwrite existing tables)\n");
-    printf("  /OLD       Legacy LOAD.EXE 4.50 (4/27/90) mode (Narc, Trog).\n");
-    printf("  /OLD2      Legacy LOAD.EXE 4.65 (9/3/91) mode (Total Carnage).\n");
-    printf("               Old-style: Motorola hex (>XXXX), no CTRL field,\n");
-    printf("               RLC> run-length encoding, 8bpp default.\n");
-    printf("  /H         Intel hex (0XXXXH) with /OLD (modern assembler compat)\n");
-    printf("  /?         This help\n");
-    printf("\n");
-    if (arg) {
-        printf("Unknown argument: %s\n", arg);
-        printf("Did you mean one of these?\n");
-        printf("  /R, /T, /F, /I, /D, /V, /E, /P, /L, /B, /3, /A, /OLD, /OLD2, /H\n");
-        printf("\n");
+/* copy a directory name, accepting DOS separators on other systems */
+static void set_dir(char *dst, const char *src) {
+    snprintf(dst, MAX_PATH, "%s", src ? src : "");
+    for (char *p = dst; *p; p++)
+        if (*p == '\\') *p = PATH_SEP;
+    size_t n = strlen(dst);
+    while (n > 1 && (dst[n-1] == '/' || dst[n-1] == '\\')) dst[--n] = 0;
+}
+
+/* The LOD file: ".LOD" is added if there is no extension, and a bare name is
+ * looked for in `dir`.  Other spellings of the case are tried too. */
+static void find_lod(char *path, const char *dir) {
+    char name[MAX_PATH], full[MAX_PATH];
+    const char *base = basename_p(path);
+    int bare = base == path;
+    for (int pass = 0; pass < 3; pass++) {
+        snprintf(name, MAX_PATH, "%s", path);
+        char *b = name + (base - path);
+        if (pass == 1) upcase(b);
+        if (pass == 2) for (char *q = b; *q; q++) *q = (char)tolower((unsigned char)*q);
+        if (!strchr(b, '.') && strlen(name) + 5 < MAX_PATH)
+            strcat(name, pass == 2 ? ".lod" : ".LOD");
+        if (bare && dir[0]) path_cat(full, dir, name, MAX_PATH);
+        else snprintf(full, MAX_PATH, "%s", name);
+        FILE *f = fopen(full, "r");
+        if (f) { fclose(f); break; }
+        if (pass == 2) return;                       /* not found: report what was typed */
     }
-    printf("Example:\n");
-    printf("  loadimg MK2MIL /P /T=C:\\TMP\n");
-    printf("  loadimg MK2MIL.LOD /P /T /V\n");
-    printf("  loadimg MK2MIL /R          (headerless raw)\n");
-    printf("  loadimg MK2MIL /R=/tmp/out (headerless raw to path)\n");
+    snprintf(path, MAX_PATH, "%s", full);
+}
+
+static void print_usage(const char *arg) {
+    printf("loadimg v%s - Williams/Midway arcade image loader (replaces LOAD.EXE / LOAD2.EXE)\n", VERSION);
+    fputs(
+    "Usage: loadimg <lod_file> [flags]\n"
+    "\n"
+    "  lod_file   the load list; \".LOD\" is added if missing.  A name without a\n"
+    "             directory is taken from IMGDIR if that is set (see /D)\n"
+    "\n"
+    "Output:\n"
+    "  /T[=DIR]   write the table files (.TBL, .ASM, .GLO), in DIR if given\n"
+    "  /TI        write the table files into the image directory\n"
+    "  /F=DIR     directory for the .IRW image file (the .IRW is always written)\n"
+    "  /FI        write the .IRW into the image directory\n"
+    "  /R[=DIR]   write the .IRW without its 0x44-byte header, in DIR if given\n"
+    "  /A         append to existing table files instead of overwriting them\n"
+    "\n"
+    "Input:\n"
+    "  /I=DIR     directory of the .IMG and .BIN files (/O=DIR is the same);\n"
+    "             the default is the IMGDIR environment variable\n"
+    "  /D=DIR     directory of the LOD file\n"
+    "  /DI /DS /DC   LOD file in IMGDIR, in SRCDIR, in the current directory\n"
+    "\n"
+    "Image data and tables:\n"
+    "  /E         dual-banked image memory (bank from the ***> line)\n"
+    "  /P         pad each row to a multiple of 4 pixels\n"
+    "  /L         start every image on a 16-bit boundary\n"
+    "  /B         bits per pixel from the palette's size, not from the pixels\n"
+    "  /3         at most 3 scales per image\n"
+    "  /LOAD2     write tables as LOAD2.EXE did (NBA Hangtime); use with /E\n"
+    "\n"
+    "Old loaders:\n"
+    "  /OLD       LOAD.EXE 4.50, 4/27/90 (Narc, Trog)\n"
+    "  /OLD2      LOAD.EXE 4.65, 9/3/91 (Total Carnage)\n"
+    "             both: >XXXX hex, no CTRL field, RLC> run-length coding, 8 bpp\n"
+    "  /H         with /OLD or /OLD2, write 0XXXXH hex instead\n"
+    "\n"
+    "Other:\n"
+    "  /V         verbose\n"
+    "  /X         accepted for old batch files (nothing is ever downloaded)\n"
+    "  -v         print the version (also --version)\n"
+    "  /?, -?     show this help (also --help, or no arguments)\n"
+    "\n"
+    "Flags are not case sensitive.\n"
+    "\n"
+    "Examples:\n"
+    "  loadimg MK2MIL /P /T=C:\\TMP\n"
+    "  loadimg MK2MIL.LOD /P /T /V\n"
+    "  loadimg MK2MIL /R=/tmp/out      (headerless raw file)\n",
+    stdout);
+    if (arg) printf("\nUnknown argument: %s\n", arg);
 }
 
 int main(int argc, char *argv[]) {
@@ -3306,9 +3484,13 @@ int main(int argc, char *argv[]) {
     char lod_file[MAX_PATH] = {0};
     char tbl_dir[MAX_PATH] = {0};
     char raw_dir[MAX_PATH] = {0};
+    char lod_dir_flag = 0;                  /* the letter or '=' after /D */
+
+    set_dir(g.imgdir, getenv("IMGDIR"));
 
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
+        if (strcmp(a, "-?") == 0 || strcmp(a, "--help") == 0) { print_usage(NULL); return 0; }
         if (strcmp(a, "--version") == 0 || strcmp(a, "-v") == 0) {
             printf("loadimg v%s\n", VERSION);
             return 0;
@@ -3318,7 +3500,8 @@ int main(int argc, char *argv[]) {
             { char abuf[64]; strncpy(abuf, a, 63); abuf[63] = 0; upcase(abuf);
               if (strcmp(abuf, "/OLD") == 0) { g.old_mode = 1; continue; }
               if (strcmp(abuf, "/OLD2") == 0) { g.old_mode = 2; continue; }
-              if (strcmp(abuf, "/H") == 0) { g.intel_hex = 1; continue; } }
+              if (strcmp(abuf, "/H") == 0) { g.intel_hex = 1; continue; }
+              if (strcmp(abuf, "/LOAD2") == 0) { g.load2 = 1; continue; } }
 
             char flag = (char)toupper((unsigned char)a[1]);
             char *val = a + 2;
@@ -3327,15 +3510,25 @@ int main(int argc, char *argv[]) {
             case 'T':
                 g.build_tables = 1;
                 if (*val == '=') strncpy(tbl_dir, val+1, MAX_PATH-1);
-                else if (*val == 'I') strncpy(tbl_dir, g.imgdir, MAX_PATH-1);
+                else if (toupper((unsigned char)*val) == 'I') strncpy(tbl_dir, g.imgdir, MAX_PATH-1);
+                else if (toupper((unsigned char)*val) == 'S') set_dir(tbl_dir, getenv("SRCDIR"));
                 break;
             case 'F':
                 g.build_raw = 1;
                 if (*val == '=') strncpy(raw_dir, val+1, MAX_PATH-1);
-                else if (*val == 'I') strncpy(raw_dir, g.imgdir, MAX_PATH-1);
+                else if (toupper((unsigned char)*val) == 'I') strncpy(raw_dir, g.imgdir, MAX_PATH-1);
+                else if (toupper((unsigned char)*val) == 'S') set_dir(raw_dir, getenv("SRCDIR"));
                 break;
             case 'I': strncpy(g.imgdir, val[0]=='='?val+1:val, MAX_PATH-1); break;
-            case 'D': strncpy(g.loddir, val[0]=='='?val+1:val, MAX_PATH-1); break;
+            case 'D':
+                lod_dir_flag = (char)toupper((unsigned char)*val);
+                if (lod_dir_flag == '=') set_dir(g.loddir, val + 1);
+                else if (!lod_dir_flag || !strchr("ISC", lod_dir_flag) || val[1]) {
+                    fprintf(stderr, "Unknown flag: %s\n", a);
+                    print_usage(a);
+                    return 1;
+                }
+                break;
             case 'O': strncpy(g.imgdir, val[0]=='='?val+1:val, MAX_PATH-1); break;
             case 'V': g.verbose = 1; break;
             case 'E': g.dual_bank = 1; break;
@@ -3347,6 +3540,7 @@ int main(int argc, char *argv[]) {
                 break;
             case 'L': g.align16 = 1; break;
             case 'B': g.bpp_from_pal = 1; break;
+            case 'X': break;                        /* "do not download": there is no board */
             case '3': g.limit3scales = 1; break;
             case 'A': g.append = 1; break;
             case '?': print_usage(NULL); return 0;
@@ -3361,6 +3555,11 @@ int main(int argc, char *argv[]) {
     }
 
     if (!lod_file[0]) { fprintf(stderr, "No LOD file specified.\n"); return 1; }
+
+    if (lod_dir_flag == 'S') set_dir(g.loddir, getenv("SRCDIR"));
+    else if (!lod_dir_flag || lod_dir_flag == 'I') snprintf(g.loddir, MAX_PATH, "%s", g.imgdir);
+    else if (lod_dir_flag == 'C') g.loddir[0] = 0;
+    find_lod(lod_file, g.loddir);
 
     if (g.old_mode == 1) g.dedup = 0;  /* /OLD1: most LOAD.EXE 4.50 builds lack sprite dedup */
     /* /OLD2 (LOAD.EXE 4.65): dedup on with per-line scoping + ANIX/ANIY + memcmp verification */
@@ -3485,7 +3684,7 @@ int main(int argc, char *argv[]) {
                 }
                 if (!g.old_mode && g.n_glo_files > 0)
                     fprintf(imgasm_fp, "\r\n");
-                if (!g.old_mode) {
+                if (!g.old_mode && !g.load2) {     /* /LOAD2 appends them below */
                     for (int gi = 0; gi < g.n_glo_files; gi++) {
                         fprintf(imgasm_fp, "\t.include %s\r\n", g.glo_files[gi]);
                         if (gi < g.n_glo_files - 1)
@@ -3499,7 +3698,7 @@ int main(int argc, char *argv[]) {
          * right after the header (.even line), not at the end.
          * Skip for /OLD mode: header already has .include imgtbl.glo and
          * BGNDTBL.GLO is handled by the BBB handler. */
-        if (!need_write && g.n_glo_files > 0 && !g.old_mode) {
+        if (!need_write && g.n_glo_files > 0 && !g.old_mode && !g.load2) {
             FILE *imgasm_fp = fopen(imgasm_path, "r");
             if (imgasm_fp) {
                 char buf[65536];
@@ -3531,7 +3730,20 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (g.asm_fp) {
+    if (g.load2 && g.build_tables) {
+        /* LOAD2 ends IMGTBL.ASM with the other global files */
+        char path[MAX_PATH];
+        if (g.tbldir[0]) path_cat(path, g.tbldir, "IMGTBL.ASM", MAX_PATH);
+        else strncpy(path, "IMGTBL.ASM", MAX_PATH-1);
+        if (g.asm_fp) fflush(g.asm_fp);
+        FILE *f = g.n_glo_files ? fopen(path, "a") : NULL;
+        for (int gi = 0; f && gi < g.n_glo_files; gi++)
+            if (strcasecmp(g.glo_files[gi], "IMGTBL.GLO"))
+                fprintf(f, "\t.include %s\r\n\r\n", g.glo_files[gi]);
+        if (f) fclose(f);
+    }
+
+    if (g.asm_fp && !(g.load2 && strstr(g.asm_path, "IMGTBL.ASM"))) {
         fprintf(g.asm_fp, "\t.TEXT\r\n");
         if (g.old_mode == 2) {
             fputc(0x1a, g.asm_fp);

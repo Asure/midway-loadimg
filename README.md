@@ -120,14 +120,15 @@ loadimg <lod_file> [flags]
 | `/R[=dir]` | Headerless raw IRW — no 0x44-byte header (optionally to directory) |
 | `/T[=dir]` | Build TBL/ASM/GLO table files (optionally to directory) |
 | `/F[=dir]` | Build IRW binary (optionally to directory) |
-| `/X` | Skip IRW generation (TBL only) |
-| `/I[=dir]` | Source image directory for `.IMG` files |
-| `/D[=dir]` | LOD file directory |
+| `/X` | Accepted for old batch files (`LOAD2`: do not download to the board; nothing is downloaded here) |
+| `/I[=dir]` | Source image directory for `.IMG` files (default: the `IMGDIR` environment variable) |
+| `/D=dir`, `/DI`, `/DS`, `/DC` | LOD file directory: given, `IMGDIR`, `SRCDIR`, current. Without it a bare LOD name is taken from `IMGDIR` if set |
 | `/V` | Verbose output |
+| `/LOAD2` | Write tables as `LOAD2.EXE` did (NBA Hangtime); use with `/E`. Image memory starts at `02000000H` without a `***>` line, and a name found in two libraries is listed once per table |
 | `/E` | Dual-banked image memory (ED adjustment) |
 | `/P` | Pad images to 4-bit boundary (stride alignment) |
 | `/L` | Align images to 16-bit boundaries |
-| `/B` | Derive bpp from pixel data, not palette size |
+| `/B` | Bits per pixel from the palette's declared size, not from the pixel data |
 | `/3` | Limit LOD scales to 3 (full, half, quarter, no eighth) |
 | `/A` | Append mode — open existing GLO/TBL/ASM/PAL files and append new entries instead of truncating |
 | `/OLD` | Legacy LOAD.EXE 4.50 mode — old-style output for Narc, Trog (and Smash TV /ROBOY). No CTRL field, SAG+PAL on same `.long` line, `RLC>` run-length encoding. Use `/H` for Intel hex format. |
