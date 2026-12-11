@@ -223,6 +223,11 @@ typedef struct {
     uint32_t checksum;
     int      sag_is_cached;
     int      ite_pttbl;
+    /* MON>: parts of a multipart image after the first.  BON>: collision box */
+    int      part_count;           /* 0: no MON>, no count line */
+    struct { int sizx, sizy, anix, aniy, sag_is_cached; uint32_t sag; uint16_t ctrl; } part[4];
+    PTTBL   *box_entry;            /* the entry at its true position */
+    int      has_cbox, cbox_x, cbox_y, cbox_w, cbox_h;
 } ImageEntry;
 
 typedef struct {
@@ -253,6 +258,8 @@ typedef struct {
 
 typedef struct {
     int      zon;
+    int      mon;         /* MON>/MOF>: one record part per point table box */
+    int      bon;         /* BON>/BOF>: collision box line */
     int      dedup;  /* 1 = CON> (checksums ON), 0 = COF> (checksums OFF) */
     int      pon;
     int      xon;
@@ -779,7 +786,15 @@ static ImgFile* img_load(const char *path) {
     return img;
 }
 
+/* MON>: the part being encoded has its own copy of the pixels */
+static const IMG_REC *part_rec_ptr;
+static uint8_t *part_pix;
+/* LOADW loads every image into one buffer that it never clears, so a box that
+ * reaches below its image picks up what an earlier, larger image left there */
+static uint8_t load_buf[1u << 20];
+
 static uint8_t* img_pixels(ImgFile *img, IMG_REC *rec) {
+    if (rec == part_rec_ptr) return part_pix;
     if (rec->oset == 0 || rec->oset >= (uint32_t)img->size) return NULL;
     return img->data + rec->oset;
 }
@@ -1359,6 +1374,34 @@ static int ihdr_has(int field) {
     return 0;
 }
 
+/* /A: palettes already in IMGPAL.ASM are not written again, and one blank line
+ * separates the new ones from the old */
+static char **old_pals;
+static int n_old_pals, pal_need_sep;
+
+static void read_old_pals(FILE *fp) {
+    char line[256];
+    long size;
+    fseek(fp, 0, SEEK_SET);
+    while (fgets(line, sizeof line, fp)) {
+        size_t n = strcspn(line, ":\r\n");
+        if (n == 0 || line[n] != ':' || line[0] == '\t' || line[0] == ' ') continue;
+        line[n] = 0;
+        old_pals = realloc(old_pals, (n_old_pals + 1) * sizeof *old_pals);
+        if (!old_pals || !(old_pals[n_old_pals] = strdup(line))) die("out of memory");
+        n_old_pals++;
+    }
+    fseek(fp, 0, SEEK_END);
+    size = ftell(fp);
+    pal_need_sep = size > 0;
+}
+
+static int pal_in_old_file(const char *name) {
+    for (int i = 0; i < n_old_pals; i++)
+        if (!strcmp(old_pals[i], name)) return 1;
+    return 0;
+}
+
 static void write_palette(PaletteEntry *pe, ImgFile *img, int palnum, int actual_idx) {
     if (pe->written) return;
     pe->written = 1;
@@ -1370,6 +1413,11 @@ static void write_palette(PaletteEntry *pe, ImgFile *img, int palnum, int actual
 
     FILE *fp = g.pal_fp;
     if (!fp) return;
+    if (pal_in_old_file(pe->name)) goto globals;
+    if (pal_need_sep) {
+        fprintf(fp, "\r\n");
+        pal_need_sep = 0;
+    }
     fprintf(fp, "%s:\r\n", pe->name);
     if (g.old_mode && !g.intel_hex)
         fprintf(fp, "\t.word\t%3d\r\n", pe->numc);
@@ -1403,6 +1451,7 @@ static void write_palette(PaletteEntry *pe, ImgFile *img, int palnum, int actual
     if (g.pal_fp)
         fprintf(g.pal_fp, "\r\n");
 
+globals:
     if (g.glo_fp && g.load2 && g.glo_on && strcmp(g.glo_file, g.main_glo_path)) {
         FILE *m = fopen(g.main_glo_path, "a");
         if (m) { fprintf(m, "\t.globl\t%s\r\n", pe->name); fclose(m); }
@@ -1448,6 +1497,8 @@ static int get_ihdr_word_value(ImageEntry *ie, int field, int denom) {
         return 0;
     }
     case IHDR_PT3Y: {
+        if (g.load2 && !g.ite_pttbl) return ie->box_entry ? (int)ie->box_entry->id : 0;
+        if (ie->box_entry) return (int)ie->box_entry->id;
         if (ie->pttbl && g.ite_pttbl) return (int)ie->pttbl->id;
         if (ie->pttbl_shared && ie->pttbl_shared->Y) return (int)ie->pttbl_shared->Y;
         if (ie->pttbl) return (int)(int8_t)ie->pttbl->box[1].x;
@@ -1460,6 +1511,63 @@ static int get_ihdr_word_value(ImageEntry *ie, int field, int denom) {
 
 /* Section base bit offset for ***> address changes */
 static uint32_t section_base_bit = 0;
+
+/* /SEQ: animation sequence tables, as Williams' WWFLD wrote them.  Images named
+ * <seq><two digits>[letter] form sequence <seq>: a .long 0, then one entry per
+ * frame number from 1 up to the highest, 0 where there is no such image. */
+static int want_seq;
+static char (*seq_names)[64];
+static int n_seq_names;
+
+static void seq_collect(const char *s) {
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == ',') s++;
+        char nm[64];
+        int n = 0;
+        while (*s && !strchr(" \t,\r\n:*;", *s)) {
+            if (n < 63) nm[n++] = *s;
+            s++;
+        }
+        nm[n] = 0;
+        while (*s && *s != ',') s++;      /* options after the name */
+        if (!n) continue;
+        seq_names = realloc(seq_names, (n_seq_names + 1) * sizeof *seq_names);
+        if (!seq_names) die("out of memory");
+        strcpy(seq_names[n_seq_names++], nm);
+    }
+}
+
+/* length of the sequence name and the frame number, 0 if the name has none */
+static int seq_split(const char *nm, int *frame) {
+    int n = (int)strlen(nm);
+    if (n && isalpha((unsigned char)nm[n - 1])) n--;
+    if (n < 3 || !isdigit((unsigned char)nm[n - 1]) || !isdigit((unsigned char)nm[n - 2])) return 0;
+    *frame = (nm[n - 2] - '0') * 10 + (nm[n - 1] - '0');
+    return n - 2;
+}
+
+static void seq_write(const char *path) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) die("cannot create: %s", path);
+    for (int i = 0; i < n_seq_names; i++) {
+        int frame, f, len = seq_split(seq_names[i], &frame), max = 0, seen = 0;
+        const char *at[100] = {0};
+        if (!len) continue;
+        for (int j = 0; j < n_seq_names; j++) {
+            if (seq_split(seq_names[j], &f) != len || strncmp(seq_names[i], seq_names[j], len)) continue;
+            if (j < i) { seen = 1; break; }
+            at[f] = seq_names[j];
+            if (f > max) max = f;
+        }
+        if (seen || !max) continue;
+        fprintf(fp, "%.*s:\r\n\t.long 0\r\n", len, seq_names[i]);
+        for (f = 1; f <= max; f++)
+            fprintf(fp, "%s%s%s", (f - 1) % 8 ? "," : "\t.long ", at[f] ? at[f] : "0",
+                    f % 8 == 0 || f == max ? "\r\n" : "");
+        fprintf(fp, "\r\n");
+    }
+    fclose(fp);
+}
 
 /* Write one image entry to TBL file, following the IHDR> directive exactly.
  * Fields are output in IHDR order. SZ_W fields are comma-separated on .word lines;
@@ -1484,8 +1592,41 @@ static int load2_listed(const char *table, const char *name) {
     return 0;
 }
 
+static void write_image_fields(FILE *fp, ImageEntry *ie);
+
 static void write_image_tbl(FILE *fp, ImageEntry *ie) {
+    if (ie->part_count) fprintf(fp, "\t.word\t%d\r\n", ie->part_count);
     fprintf(fp, "%s:\r\n", ie->name);
+    write_image_fields(fp, ie);
+    if (ie->has_cbox)
+        fprintf(fp, "\t.word\t%d,%d,%d,%d\r\n", ie->cbox_x, ie->cbox_y, ie->cbox_w, ie->cbox_h);
+
+    /* further parts carry only size, anim point, address and DMA control */
+    if (ie->part_count > 1) {
+        IhdrField all[sizeof g.ihdr / sizeof g.ihdr[0]];
+        int n_all = g.n_ihdr, n = 0;
+        memcpy(all, g.ihdr, sizeof all);
+        for (int i = 0; i < n_all; i++) {
+            int f = all[i].field;
+            if (f == IHDR_SIZX || f == IHDR_SIZY || f == IHDR_ANIX || f == IHDR_ANIY
+                    || f == IHDR_SAG || f == IHDR_CTRL)
+                g.ihdr[n++] = all[i];
+        }
+        g.n_ihdr = n;
+        for (int k = 0; k < ie->part_count - 1; k++) {
+            ImageEntry p = *ie;
+            p.sizx = ie->part[k].sizx;   p.sizy = ie->part[k].sizy;
+            p.anix = ie->part[k].anix;   p.aniy = ie->part[k].aniy;
+            p.sag = ie->part[k].sag;     p.ctrl = ie->part[k].ctrl;
+            p.sag_is_cached = ie->part[k].sag_is_cached;
+            write_image_fields(fp, &p);
+        }
+        memcpy(g.ihdr, all, sizeof all);
+        g.n_ihdr = n_all;
+    }
+}
+
+static void write_image_fields(FILE *fp, ImageEntry *ie) {
 
     int have_pal = (g.pon && ie->pal_name[0]);
 
@@ -1734,6 +1875,23 @@ static int palette_bpp(ImgFile *img, int stored_palnum) {
     return p && p->bitspix >= 1 && p->bitspix <= 8 ? p->bitspix : 0;
 }
 
+/* MON>/BON>: an image's point table entry.  The table follows the palette
+ * records (three default palettes are not stored) and the sequences and scripts,
+ * each a 98-byte header with num 18-byte entries. */
+static PTTBL *box_entry(ImgFile *img, int num) {
+    if (num < 0 || img->norm_images) return NULL;
+    size_t ofs = (size_t)img->hdr.oset + (size_t)img->hdr.imgcnt * IMG_REC_SIZE;
+    if (img->hdr.palcnt > NUMDEFPAL) ofs += (size_t)(img->hdr.palcnt - NUMDEFPAL) * sizeof(PAL_REC);
+    for (int i = 0; i < img->hdr.seqcnt + img->hdr.scrcnt; i++) {
+        uint16_t entries;
+        if (ofs + 98 > img->size) return NULL;
+        memcpy(&entries, img->data + ofs + 18, 2);
+        ofs += 98 + (size_t)entries * 18;
+    }
+    ofs += (size_t)num * sizeof(PTTBL);
+    return ofs + sizeof(PTTBL) <= img->size ? (PTTBL*)(img->data + ofs) : NULL;
+}
+
 static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_override) {
     /* Track image names already processed within the current IMG file.
      * LOADW skips duplicate name references in ---> lines. */
@@ -1774,7 +1932,7 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
         for (int si = 0; si < n_seen; si++)
             if (strcmp(seen_names[si], name) == 0) { dup = 1; break; }
         if (!dup && n_seen < 4096) strncpy(seen_names[n_seen++], name, MAX_NAME-1);
-        if (dup) {
+        if (dup && !g.load2) {   /* LOADW stores a repeated image again, unless CON> finds it */
             while (*p && *p != ',' && *p != '\r' && *p != '\n') p++;
             continue;
         }
@@ -1827,9 +1985,55 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
              continue;
          }
 
+        /* MON>: one part for each box of the image's point table entry */
+        PTTBL *entry = g.mon || g.bon || g.load2 ? box_entry(cur->imgfile, rec->pttblnum) : NULL;
+        PTBOX boxes[5];
+        int n_boxes = 0;
+        for (int k = 0; g.mon && entry && k < 5; k++)
+            if (entry->box[k].w || entry->box[k].h) boxes[n_boxes++] = entry->box[k];
+        IMG_REC *whole = rec, part_rec;
+        uint8_t *whole_pix = img_pixels(cur->imgfile, whole);
+        ImageEntry *head = NULL, *ie = NULL;
+        if (g.load2 && whole_pix) {
+            size_t len = (size_t)IMG_STRIDE(whole->w) * whole->h;
+            size_t avail = cur->imgfile->data + cur->imgfile->size - whole_pix;
+            if (len > avail) len = avail;
+            if (len <= sizeof load_buf) memcpy(load_buf, whole_pix, len);
+        }
+        int n_parts = n_boxes && whole_pix ? n_boxes : 1;
+        const uint8_t *cut_pix[5];
+        size_t cut_len[5];
+        int n_cut = 0;
+
+        for (int part = 0; part < n_parts; part++) {
+        if (n_boxes && whole_pix) {
+            int bw = boxes[part].w + 1, bh = boxes[part].h + 1;
+            part_rec = *whole;
+            part_rec.w = (uint16_t)bw;
+            part_rec.h = (uint16_t)bh;
+            part_rec.anix = (int16_t)(whole->anix - boxes[part].x);
+            part_rec.aniy = (int16_t)(whole->aniy - boxes[part].y);
+            /* the second anim point moves with the box; -1 means none */
+            if (whole->anix2 != -1) part_rec.anix2 = (int16_t)(whole->anix2 - boxes[part].x);
+            if (whole->aniy2 != -1) part_rec.aniy2 = (int16_t)(whole->aniy2 - boxes[part].y);
+            part_pix = calloc((size_t)IMG_STRIDE(bw), (size_t)bh);   /* kept: dedup compares it */
+            if (!part_pix) die("out of memory");
+            /* LOADW does not clip a box to the image: it reads on, into the
+             * next row or below the image */
+            for (int y = 0; y < bh; y++) {
+                size_t from = (size_t)(boxes[part].y + y) * IMG_STRIDE(whole->w) + boxes[part].x;
+                if (from + bw <= sizeof load_buf)
+                    memcpy(part_pix + y * IMG_STRIDE(bw), load_buf + from, bw);
+            }
+            cut_pix[n_cut] = part_pix;
+            cut_len[n_cut++] = (size_t)IMG_STRIDE(bw) * bh;
+            rec = &part_rec;
+            part_rec_ptr = rec;
+        }
+
         /* Determine SIZX from PTTBL: SIZX = PTTBL[pttblnum - n_special].BOX[1].W */
         int pttbl_sizx = 0;
-        if (rec->pttblnum >= 0 && cur->imgfile->pttbls) {
+        if (!g.load2 && rec->pttblnum >= 0 && cur->imgfile->pttbls) {
             if (rec->pttblnum >= 0 && rec->pttblnum < cur->imgfile->n_pttbls) {
                 PTTBL *pt = &cur->imgfile->pttbls[rec->pttblnum];
                 /* LOADW uses BOX[1].W (= box[0].w) as compression width.
@@ -1900,7 +2104,7 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
         CompParams cp = analyze_image(cur->imgfile, rec, bpp, pttbl_sizx);
 
         if (g.n_images >= MAX_IMAGES) die("too many images");
-        ImageEntry *ie = &g.images[g.n_images++];
+        ie = &g.images[g.n_images++];
         memset(ie, 0, sizeof(*ie));
         /* Use IMG record name (preserving case) for TBL label */
         {
@@ -2223,6 +2427,33 @@ static void parse_imglist(const char *line, CurrentImg *cur, int n_scales_overri
             ie->scale_ctrls[s] = cp.ctrl;
         }
 
+        if (!part) head = ie;
+        else if (part <= 4) {
+            head->part[part - 1].sizx = ie->sizx;
+            head->part[part - 1].sizy = ie->sizy;
+            head->part[part - 1].anix = ie->anix;
+            head->part[part - 1].aniy = ie->aniy;
+            head->part[part - 1].sag = ie->sag;
+            head->part[part - 1].ctrl = ie->ctrl;
+            head->part[part - 1].sag_is_cached = ie->sag_is_cached;
+            g.n_images--;
+        }
+        }   /* parts */
+        for (int k = 0; k < n_cut; k++)     /* the finished parts end up in the buffer too */
+            if (cut_len[k] <= sizeof load_buf) memcpy(load_buf, cut_pix[k], cut_len[k]);
+        part_rec_ptr = NULL;
+        rec = whole;
+        ie = head;
+        ie->part_count = g.mon ? n_parts : 0;
+        ie->box_entry = entry;
+        ie->has_cbox = g.bon;       /* zeros without a point table entry */
+        if (g.bon && entry) {
+            ie->cbox_x = (int8_t)entry->cbox.x - whole->anix;
+            ie->cbox_y = (int8_t)entry->cbox.y - whole->aniy;
+            ie->cbox_w = entry->cbox.w;
+            ie->cbox_h = entry->cbox.h;
+        }
+
           int listed = g.load2 && g.build_tables && g.asm_fp
                        && load2_listed(g.asm_path, ie->name[0] ? ie->name : name);
           if (listed)
@@ -2341,6 +2572,8 @@ static void scan_for_bbb(const char *lod_path) {
     fclose(f);
 }
 
+static int bgnd_comment = 1, bgnd_count_files;
+
 /* Main LOD processing pass */
 static void process_lod(const char *lod_path) {
     FILE *f = fopen(lod_path, "r");
@@ -2371,7 +2604,7 @@ static void process_lod(const char *lod_path) {
         /* LOAD2 features this loader does not have */
         if (!strncmp(upper, "UNI>", 4) || !strncmp(upper, "UFN>", 4) || !strncmp(upper, "UGL>", 4))
             die("universe files are not supported: %s", line);
-        if (!strncmp(upper, "BOF>", 4) || !strncmp(upper, "MOF>", 4) || !strncmp(upper, "MPB>", 4)
+        if (!strncmp(upper, "MPB>", 4)
             || !strncmp(upper, "ZAL>", 4))
             fprintf(stderr, "WARNING: directive not supported, ignored: %s\n", line);
 
@@ -2571,7 +2804,7 @@ static void process_lod(const char *lod_path) {
                 if (g.bgndpal_fp) {
                     fprintf(g.bgndpal_fp, "\t.OPTION\tB,D,L,T\r\n");
                     fprintf(g.bgndpal_fp, "\t.include\t\"BGNDTBL.GLO\"\r\n");
-                    fprintf(g.bgndpal_fp, "\t.DATA\r\n\r\n");
+                    fprintf(g.bgndpal_fp, g.load2 ? "\t.DATA\r\n" : "\t.DATA\r\n\r\n");
                 }
                 g.bgndequ_fp = fopen("BGNDEQU.H", "w");
                 g.bgndtbl_glo_fp = fopen("BGNDTBL.GLO", "w");
@@ -2650,6 +2883,9 @@ static void process_lod(const char *lod_path) {
             char cur_hdrs[64] = "";
             if (g.bgnd_fp) {
                 snprintf(cur_hdrs, sizeof(cur_hdrs), "%sHDRS", hdr_suffix);
+                /* LOADW: a blank line between backgrounds, comments on each first header */
+                if (g.load2 && bgnd_count_files++) fputs("\r\n", g.bgnd_fp);
+                bgnd_comment = 1;
                 fprintf(g.bgnd_fp, "%s:\r\n", cur_hdrs);
             }
              if (g.bgndtbl_glo_fp) {
@@ -2937,7 +3173,7 @@ static void process_lod(const char *lod_path) {
                          }
                            do_cmp = (g.zon && sizx_a >= 10 && comp_bits <= raw_bits) ? 1 : 0;
                           /* Images smaller than 10 pixels wide/tall are never compressed */
-                          if (w < 10 || h < 10) { do_cmp = 0; g.n_small_uncompressed++; }
+                          if (w < 10 || (h < 10 && !g.load2)) { do_cmp = 0; g.n_small_uncompressed++; }
                           /* When not compressing, LM/TM are irrelevant — reset to 0 */
                           if (!do_cmp) { best_lm = 0; best_tm = 0; }
                           img_bpp[di] = per_bpp; img_cmp[di] = do_cmp;
@@ -3048,8 +3284,8 @@ static void process_lod(const char *lod_path) {
                 if (g.bgnd_fp) {
                     uint16_t ctrl = (uint16_t)(((img_bpp[di] == 8 ? 0 : img_bpp[di]) << 12) | (img_tm[di] << 10) |
                                                 (img_lm[di] << 8) | (img_cmp[di] ? 0x80 : 0));
-                    static int first_bgnd = 1;
-                    const char *hx = g.old_mode && !g.intel_hex ? ">%X" : "0%xH";
+                    int first_bgnd = bgnd_comment;
+                    const char *hx = g.old_mode && !g.intel_hex ? ">%X" : g.load2 ? "0%XH" : "0%xH";
                     fprintf(g.bgnd_fp, "\t.word\t%d,%d%s\r\n", w, h, first_bgnd ? "\t;x size, y size" : "");
                     fprintf(g.bgnd_fp, "\t.long\t");
                     fprintf(g.bgnd_fp, hx, g.base_addr + img_sags[di]
@@ -3057,7 +3293,7 @@ static void process_lod(const char *lod_path) {
                     fprintf(g.bgnd_fp, "%s\r\n", first_bgnd ? "\t;address" : "");
                     if (!g.old_mode)
                         fprintf(g.bgnd_fp, "\t.word\t0%XH%s\r\n", ctrl, first_bgnd ? "\t;dma ctrl" : "");
-                    first_bgnd = 0;
+                    bgnd_comment = 0;
                 }
             }
 
@@ -3139,7 +3375,7 @@ static void process_lod(const char *lod_path) {
                          n_blk++;
                      }
                        /* Output in BDB file order (no sorting) */
-                        const char *hx2 = g.old_mode && !g.intel_hex ? ">%X" : "0%xH";
+                        const char *hx2 = g.old_mode && !g.intel_hex ? ">%X" : g.load2 ? "0%XH" : "0%xH";
                         for (int bi = 0; bi < n_blk; bi++) {
                              if (bi == 0) {
                                 fprintf(g.bgnd_fp, "\t.word\t");
@@ -3231,18 +3467,23 @@ static void process_lod(const char *lod_path) {
                     if (already_written) continue;
                     fprintf(g.bgndpal_fp, "%s:\t;PAL #%d\r\n", pals[pi].name, pi);
                     fprintf(g.bgndpal_fp, "\t.word\t%d\t;pal size\r\n", pals[pi].cnt);
-                    fputs("\t.word\t", g.bgndpal_fp);
+                    if (!g.load2) fputs("\t.word\t", g.bgndpal_fp);
                     const char *hx3 = g.old_mode && !g.intel_hex ? ">%X" : "%04XH";
                     for (int ci = 0; ci < pals[pi].cnt; ci++) {
+                        if (g.load2) {      /* ten to a line, zero-prefixed hex */
+                            fprintf(g.bgndpal_fp, "%s0%XH", ci % 10 ? "," : "\t.word ", pals[pi].colors[ci]);
+                            if (ci % 10 == 9 || ci == pals[pi].cnt - 1) fputs("\r\n", g.bgndpal_fp);
+                            continue;
+                        }
                         fprintf(g.bgndpal_fp, hx3, pals[pi].colors[ci]);
                         if (ci < pals[pi].cnt - 1) fputc(',', g.bgndpal_fp);
                     }
-                    fputs("\r\n\r\n", g.bgndpal_fp);
+                    if (!g.load2) fputs("\r\n\r\n", g.bgndpal_fp);
                 }
 
             /* LOAD2 lists each background's palettes after the new ones */
             if (g.load2 && g.bgndpal_fp && np > 0) {
-                fprintf(g.bgndpal_fp, "%sPALS:\r\n", hdr_suffix);
+                fprintf(g.bgndpal_fp, "\r\n%sPALS:\r\n", hdr_suffix);
                 for (int pi = 0; pi < np; pi++)
                     fprintf(g.bgndpal_fp, "\t.long\t%s\r\n", pals[pi].name);
             }
@@ -3251,11 +3492,14 @@ static void process_lod(const char *lod_path) {
             free(bdd_data);
         }
 
-        else if (!strncmp(upper, "MON>", 4)) { }
-        else if (!strncmp(upper, "BON>", 4)) { }
+        else if (!strncmp(upper, "MON>", 4)) g.mon = 1;
+        else if (!strncmp(upper, "MOF>", 4)) g.mon = 0;
+        else if (!strncmp(upper, "BON>", 4)) g.bon = 1;
+        else if (!strncmp(upper, "BOF>", 4)) g.bon = 0;
         else if (!strncmp(upper, "ROM>", 4)) { }
         else if (!strncmp(upper, "RLC>", 4)) { g.rlc = !g.rlc; }
         else if (!strncmp(upper, "--->", 4)) {
+            if (want_seq) seq_collect(upper + 4);
             if (cur.imgfile) parse_imglist(line, &cur, 0);
         }
         else if (strstr(upper, ".IMG")) {
@@ -3442,11 +3686,13 @@ static void print_directives(void) {
     "  PPP> n              bits per pixel, 0 = from the pixels\n"
     "  PON> / POF>         palettes on / off\n"
     "  ZON> / ZOF>         zero compression on / off\n"
+    "  MON> / MOF>         multipart images on / off (one part per point table box)\n"
+    "  BON> / BOF>         collision box line on / off\n"
     "  CON> / COF>         share identical images on / off\n"
     "  XON> / XOF>         extra zero pixel column and row on / off\n"
     "  RLC>                run-length coding on / off (/OLD)\n"
     "\n"
-    "Not supported: UNI>, UFN>, UGL> (universe files), BOF>, MOF>, MPB>, ZAL>.\n",
+    "Not supported: UNI>, UFN>, UGL> (universe files), MPB>, ZAL>.\n",
     stdout);
 }
 
@@ -3490,6 +3736,8 @@ static void print_usage(const char *arg) {
     "Other:\n"
     "  /V         verbose\n"
     "  /X         accepted for old batch files (nothing is ever downloaded)\n"
+    "  /SEQ       write <lod>.SEQ, animation tables built from the image names\n"
+    "             (in the /T directory), as Williams' WWFLD did\n"
     "  -v         print the version (also --version)\n"
     "  /?, -?     show this help (also --help, or no arguments)\n"
     "\n"
@@ -3535,7 +3783,8 @@ int main(int argc, char *argv[]) {
               if (strcmp(abuf, "/OLD") == 0) { g.old_mode = 1; continue; }
               if (strcmp(abuf, "/OLD2") == 0) { g.old_mode = 2; continue; }
               if (strcmp(abuf, "/H") == 0) { g.intel_hex = 1; continue; }
-              if (strcmp(abuf, "/LOAD2") == 0) { g.load2 = 1; continue; } }
+              if (strcmp(abuf, "/LOAD2") == 0) { g.load2 = 1; continue; }
+              if (strcmp(abuf, "/SEQ") == 0) { want_seq = 1; continue; } }
 
             char flag = (char)toupper((unsigned char)a[1]);
             char *val = a + 2;
@@ -3669,6 +3918,8 @@ int main(int argc, char *argv[]) {
         if (!g.pal_fp) die("cannot create: %s", pal_path);
         if (!g.append)
             write_pal_header(g.pal_fp);
+        else
+            read_old_pals(g.pal_fp);
     }
 
     g.irw_alloc = 1024 * 1024;
@@ -3801,21 +4052,24 @@ int main(int argc, char *argv[]) {
         }
         fclose(g.asm_fp);
     }
+    if (want_seq) {
+        char name[MAX_PATH], path[MAX_PATH];
+        snprintf(name, sizeof name, "%s.SEQ", lod_base_upper);
+        if (g.tbldir[0]) path_cat(path, g.tbldir, name, MAX_PATH);
+        else strncpy(path, name, MAX_PATH-1), path[MAX_PATH-1] = 0;
+        seq_write(path);
+    }
     if (g.glo_fp) fclose(g.glo_fp);
     if (g.pal_fp) {
         fseek(g.pal_fp, 0, SEEK_END);
         long pos = ftell(g.pal_fp);
         fprintf(stderr, "PAL_TRUNC: pos=%ld\n", pos);
-        if (pos >= 2) {
-            fseek(g.pal_fp, pos - 2, SEEK_SET);
-            uint8_t last2[2];
-            if (fread(last2, 1, 2, g.pal_fp) == 2) {
-                fprintf(stderr, "PAL_TRUNC: last2=0x%02x%02x\n", last2[0], last2[1]);
-                if (last2[0] == 0x0d && last2[1] == 0x0a) {
-                    ftruncate(fileno(g.pal_fp), pos - 2);
-                    fprintf(stderr, "PAL_TRUNC: truncated to %ld\n", pos - 2);
-                }
-            }
+        if (pos >= 4) {    /* drop the blank line after the last palette, nothing else */
+            char tail[4];
+            fseek(g.pal_fp, pos - 4, SEEK_SET);
+            if (fread(tail, 1, 4, g.pal_fp) == 4 && !memcmp(tail, "\r\n\r\n", 4)
+                    && ftruncate(fileno(g.pal_fp), pos - 2))
+                die("cannot trim: %s", pal_path);
         }
         fclose(g.pal_fp);
     }
