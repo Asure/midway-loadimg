@@ -146,6 +146,11 @@ loadimg MK2MIL.LOD /F
 
 ---
 
+Not supported from `LOAD2`: universe files (`UNI>`, `UFN>`, `UGL>`, `/S`, `/U`), which stop the
+run with a message; `/I` as "background data to image ROMs" (here `/I=DIR` is the image
+directory); and the `BOF>`, `MOF>`, `MPB>`, `ZAL>` directives, which warn and are ignored.
+`loadimg /H` lists the directives.
+
 ## Output Files
 
 ### TBL Format (Assembly)

@@ -2368,6 +2368,13 @@ static void process_lod(const char *lod_path) {
         strncpy(upper, line, sizeof(upper)-1);
         upcase(upper);
 
+        /* LOAD2 features this loader does not have */
+        if (!strncmp(upper, "UNI>", 4) || !strncmp(upper, "UFN>", 4) || !strncmp(upper, "UGL>", 4))
+            die("universe files are not supported: %s", line);
+        if (!strncmp(upper, "BOF>", 4) || !strncmp(upper, "MOF>", 4) || !strncmp(upper, "MPB>", 4)
+            || !strncmp(upper, "ZAL>", 4))
+            fprintf(stderr, "WARNING: directive not supported, ignored: %s\n", line);
+
         if (!strncmp(upper, "ASM>", 4)) {
             char fname[MAX_PATH];
             sscanf(line + 4, " %255s", fname);
@@ -3420,6 +3427,29 @@ static void find_lod(char *path, const char *dir) {
     snprintf(path, MAX_PATH, "%s", full);
 }
 
+static void print_directives(void) {
+    fputs(
+    ".LOD file directives (one per line; lines starting ; or / are comments):\n"
+    "\n"
+    "  name.img            image library to read from\n"
+    "  ---> A,B,C          images to load from it (NAME:xx, NAME*n scales)\n"
+    "  BBB> NAME           load a background from NAME.BDB / .BDD\n"
+    "  FRM> NAME           load a raw frame file, NAME.BIN\n"
+    "  ***> addr[,bank]    image memory address (hex) and bank\n"
+    "  ASM> FILE           table file for the images that follow\n"
+    "  GLO> FILE           file for their global labels\n"
+    "  IHDR FIELD:size,..  layout of an image header\n"
+    "  PPP> n              bits per pixel, 0 = from the pixels\n"
+    "  PON> / POF>         palettes on / off\n"
+    "  ZON> / ZOF>         zero compression on / off\n"
+    "  CON> / COF>         share identical images on / off\n"
+    "  XON> / XOF>         extra zero pixel column and row on / off\n"
+    "  RLC>                run-length coding on / off (/OLD)\n"
+    "\n"
+    "Not supported: UNI>, UFN>, UGL> (universe files), BOF>, MOF>, MPB>, ZAL>.\n",
+    stdout);
+}
+
 static void print_usage(const char *arg) {
     printf("loadimg v%s - Williams/Midway arcade image loader (replaces LOAD.EXE / LOAD2.EXE)\n", VERSION);
     fputs(
@@ -3454,13 +3484,17 @@ static void print_usage(const char *arg) {
     "  /OLD       LOAD.EXE 4.50, 4/27/90 (Narc, Trog)\n"
     "  /OLD2      LOAD.EXE 4.65, 9/3/91 (Total Carnage)\n"
     "             both: >XXXX hex, no CTRL field, RLC> run-length coding, 8 bpp\n"
-    "  /H         with /OLD or /OLD2, write 0XXXXH hex instead\n"
+    "  /H         with /OLD or /OLD2, write 0XXXXH hex instead;\n"
+    "             without a LOD file, explain the .LOD directives\n"
     "\n"
     "Other:\n"
     "  /V         verbose\n"
     "  /X         accepted for old batch files (nothing is ever downloaded)\n"
     "  -v         print the version (also --version)\n"
     "  /?, -?     show this help (also --help, or no arguments)\n"
+    "\n"
+    "Not supported from LOAD2: /S and /U (universe files), and /I without a\n"
+    "directory (background data in image ROM).\n"
     "\n"
     "Flags are not case sensitive.\n"
     "\n"
@@ -3505,6 +3539,16 @@ int main(int argc, char *argv[]) {
 
             char flag = (char)toupper((unsigned char)a[1]);
             char *val = a + 2;
+
+            if (flag == 'S' || flag == 'U') {
+                fprintf(stderr, "%s: LOAD2's universe file options (/S, /U) are not supported\n", a);
+                return 1;
+            }
+            if (flag == 'I' && !*val) {
+                fprintf(stderr, "%s: give a directory (/I=DIR). LOAD2's /I, background data in image ROM,"
+                                " is not supported\n", a);
+                return 1;
+            }
 
             switch (flag) {
             case 'T':
@@ -3554,7 +3598,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!lod_file[0]) { fprintf(stderr, "No LOD file specified.\n"); return 1; }
+    if (!lod_file[0]) {
+        if (g.intel_hex) { print_directives(); return 0; }      /* /H on its own, as LOAD2 */
+        fprintf(stderr, "No LOD file specified.\n"); return 1;
+    }
 
     if (lod_dir_flag == 'S') set_dir(g.loddir, getenv("SRCDIR"));
     else if (!lod_dir_flag || lod_dir_flag == 'I') snprintf(g.loddir, MAX_PATH, "%s", g.imgdir);
